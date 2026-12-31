@@ -7,7 +7,7 @@ ManifestDPIAware true
 !include "FileFunc.nsh"
 
 !define APP_NAME "Blood Player"
-!define APP_VERSION "0.1.0"
+!define APP_VERSION "0.1.1"
 !define APP_KEY "Software\BloodPlayer"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\BloodPlayer"
 
@@ -17,11 +17,11 @@ InstallDir "$LOCALAPPDATA\Programs\BloodPlayer"
 InstallDirRegKey HKCU "${APP_KEY}" "InstallDir"
 BrandingText "${APP_NAME} ${APP_VERSION}"
 
-VIProductVersion "0.1.0.0"
+VIProductVersion "0.1.1.0"
 VIAddVersionKey "ProductName" "${APP_NAME}"
 VIAddVersionKey "ProductVersion" "${APP_VERSION}"
 VIAddVersionKey "FileDescription" "Blood Player Installer"
-VIAddVersionKey "FileVersion" "0.1.0.0"
+VIAddVersionKey "FileVersion" "0.1.1.0"
 VIAddVersionKey "LegalCopyright" "GPL-3.0-or-later"
 
 !define MUI_ICON "..\assets\blood-player.ico"

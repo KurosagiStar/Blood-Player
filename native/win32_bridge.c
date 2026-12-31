@@ -227,6 +227,17 @@ static const wchar_t *TW(const wchar_t *es, const wchar_t *en) {
 static HWND g_settings_hwnd = NULL;
 static int g_set_hover = -1;
 static RECT g_set_rows[9]; // 8 rows + Close
+
+// About & Auto-Updater window state
+#define BP_VERSION "0.1.1"
+static HWND g_about_hwnd = NULL;
+static int g_about_hover = -1;
+static RECT g_about_btns[3]; // Check, Install, Close
+static int g_upd_state = 0;  // 0=idle, 1=checking, 2=uptodate, 3=available, 4=downloading, 5=err
+static wchar_t g_upd_msg[160] = L"";
+static char g_upd_url[512] = "";
+static int64_t g_upd_total = 0;
+static double g_upd_prog = 0.0;
 static double g_dur = 0.0;
 static double g_vol = 100.0;
 static int g_bar_visible = 1;
@@ -2158,15 +2169,351 @@ void rvp_load_last_path(int32_t kind) {
     }
 }
 
+// ===== About & GitHub Auto-Updater Window (Flow Dark Theme) =====
+
+static int run_curl_capture(const char *args_str, char *out_buf, size_t out_cap) {
+    SECURITY_ATTRIBUTES sa = { sizeof(SECURITY_ATTRIBUTES), NULL, TRUE };
+    HANDLE rpipe = NULL, wpipe = NULL;
+    if (!CreatePipe(&rpipe, &wpipe, &sa, 0)) return 0;
+    SetHandleInformation(rpipe, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOA si = { sizeof(STARTUPINFOA) };
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.hStdOutput = wpipe;
+    si.hStdError = wpipe;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi = {0};
+
+    char cmd[1024];
+    snprintf(cmd, sizeof(cmd), "curl.exe %s", args_str);
+    BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    CloseHandle(wpipe);
+    if (!ok) {
+        CloseHandle(rpipe);
+        return 0;
+    }
+    size_t total = 0;
+    DWORD rd = 0;
+    while (total + 1 < out_cap && ReadFile(rpipe, out_buf + total, (DWORD)(out_cap - 1 - total), &rd, NULL) && rd > 0) {
+        total += rd;
+    }
+    out_buf[total] = '\0';
+    WaitForSingleObject(pi.hProcess, 15000);
+    DWORD exit_code = 1;
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    CloseHandle(rpipe);
+    return exit_code == 0;
+}
+
+static int json_extract_str(const char *json, const char *key, char *dst, size_t cap) {
+    char pat[96];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return 0;
+    p = strchr(p + strlen(pat), ':');
+    if (!p) return 0;
+    p = strchr(p, '"');
+    if (!p) return 0;
+    p++;
+    size_t i = 0;
+    while (*p && *p != '"' && i + 1 < cap) dst[i++] = *p++;
+    dst[i] = '\0';
+    return i > 0;
+}
+
+static DWORD WINAPI check_update_thread(LPVOID param) {
+    (void)param;
+    static char buf[65536];
+    if (!run_curl_capture("-sSL --max-time 10 -H \"Accept: application/vnd.github+json\" -H \"User-Agent: Blood-Player\" https://api.github.com/repos/KurosagiStar/Blood-Player/releases/latest", buf, sizeof(buf))) {
+        g_upd_state = 5;
+        wcsncpy_s(g_upd_msg, 160, TW(L"No se pudo buscar actualizaciones.", L"Could not check for updates."), _TRUNCATE);
+        if (g_about_hwnd) InvalidateRect(g_about_hwnd, NULL, FALSE);
+        return 0;
+    }
+    char tag[64] = {0};
+    if (!json_extract_str(buf, "tag_name", tag, sizeof(tag))) {
+        g_upd_state = 5;
+        wcsncpy_s(g_upd_msg, 160, TW(L"No se pudo leer la versión.", L"Could not read release info."), _TRUNCATE);
+        if (g_about_hwnd) InvalidateRect(g_about_hwnd, NULL, FALSE);
+        return 0;
+    }
+    const char *ver = (tag[0] == 'v' || tag[0] == 'V') ? tag + 1 : tag;
+    if (strcmp(ver, BP_VERSION) == 0) {
+        g_upd_state = 2;
+        wcsncpy_s(g_upd_msg, 160, TW(L"Ya estás en la última versión.", L"You are on the latest version."), _TRUNCATE);
+    } else {
+        g_upd_url[0] = '\0';
+        g_upd_total = 0;
+        // Find -setup.exe browser_download_url and its size
+        const char *setup_pos = strstr(buf, "-setup.exe\"");
+        if (setup_pos) {
+            const char *url_k = setup_pos;
+            while (url_k > buf && strncmp(url_k, "\"browser_download_url\"", 22) != 0) url_k--;
+            if (strncmp(url_k, "\"browser_download_url\"", 22) == 0) {
+                json_extract_str(url_k, "browser_download_url", g_upd_url, sizeof(g_upd_url));
+            }
+            const char *sz_k = setup_pos;
+            while (sz_k > buf && strncmp(sz_k, "\"size\"", 6) != 0) sz_k--;
+            if (strncmp(sz_k, "\"size\"", 6) == 0) {
+                const char *col = strchr(sz_k, ':');
+                if (col) g_upd_total = _atoi64(col + 1);
+            }
+        }
+        if (g_upd_url[0] == '\0') {
+            snprintf(g_upd_url, sizeof(g_upd_url), "https://github.com/KurosagiStar/Blood-Player/releases/latest");
+        }
+        wchar_t wver[64];
+        MultiByteToWideChar(CP_UTF8, 0, ver, -1, wver, 64);
+        swprintf(g_upd_msg, 160, TW(L"Actualización disponible: v%s", L"Update available: v%s"), wver);
+        g_upd_state = 3;
+    }
+    if (g_about_hwnd) InvalidateRect(g_about_hwnd, NULL, FALSE);
+    return 0;
+}
+
+static DWORD WINAPI download_update_thread(LPVOID param) {
+    (void)param;
+    char tmp_dir[MAX_PATH], dest[MAX_PATH];
+    GetTempPathA(MAX_PATH, tmp_dir);
+    snprintf(dest, sizeof(dest), "%sblood-player-update.exe", tmp_dir);
+    DeleteFileA(dest);
+
+    char cmd[1024];
+    snprintf(cmd, sizeof(cmd), "curl.exe -sSL -o \"%s\" \"%s\"", dest, g_upd_url);
+    STARTUPINFOA si = { sizeof(STARTUPINFOA) };
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi = {0};
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        g_upd_state = 5;
+        wcsncpy_s(g_upd_msg, 160, TW(L"Error al descargar.", L"Download failed."), _TRUNCATE);
+        return 0;
+    }
+    while (WaitForSingleObject(pi.hProcess, 120) == WAIT_TIMEOUT) {
+        WIN32_FILE_ATTRIBUTE_DATA fad;
+        if (g_upd_total > 0 && GetFileAttributesExA(dest, GetFileExInfoStandard, &fad)) {
+            int64_t cur = ((int64_t)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+            g_upd_prog = (double)cur / (double)g_upd_total;
+            if (g_upd_prog > 0.99) g_upd_prog = 0.99;
+        }
+        if (g_about_hwnd) InvalidateRect(g_about_hwnd, NULL, FALSE);
+    }
+    DWORD ec = 1;
+    GetExitCodeProcess(pi.hProcess, &ec);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    if (ec == 0) {
+        g_upd_prog = 1.0;
+        ShellExecuteA(NULL, "open", dest, NULL, NULL, SW_SHOWNORMAL);
+        push_event(EV_QUIT, 0);
+    } else {
+        g_upd_state = 5;
+        wcsncpy_s(g_upd_msg, 160, TW(L"Error al descargar.", L"Download failed."), _TRUNCATE);
+        if (g_about_hwnd) InvalidateRect(g_about_hwnd, NULL, FALSE);
+    }
+    return 0;
+}
+
+static void paint_about_window(HWND hwnd) {
+    PAINTSTRUCT ps;
+    HDC hdc = BeginPaint(hwnd, &ps);
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    int w = rc.right - rc.left;
+    int h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0) { EndPaint(hwnd, &ps); return; }
+
+    HDC mem = CreateCompatibleDC(hdc);
+    HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
+    HGDIOBJ old_bmp = SelectObject(mem, bmp);
+
+    GpGraphics *g = NULL;
+    GdipCreateFromHDC(mem, &g);
+    GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+    GdipSetTextRenderingHint(g, TextRenderingHintClearTypeGridFit);
+
+    gp_round_rect(g, 0.5f, 0.5f, (REAL)w - 1.0f, (REAL)h - 1.0f, 8.0f,
+                  ARGB_MAKE(255, 20, 17, 21), ARGB_MAKE(255, 76, 30, 42), 1.2f);
+
+    GpFontFamily *ff = create_font_family_fallback(L"Bahnschrift", L"Segoe UI");
+    GpFontFamily *ff_m = create_font_family_fallback(L"Cascadia Mono", L"Consolas");
+    GpFont *f_title = NULL, *f_ver = NULL, *f_desc = NULL, *f_btn = NULL;
+    GdipCreateFont(ff, 19.0f, FontStyleBold, UnitPixel, &f_title);
+    GdipCreateFont(ff_m, 12.5f, FontStyleRegular, UnitPixel, &f_ver);
+    GdipCreateFont(ff, 12.0f, FontStyleRegular, UnitPixel, &f_desc);
+    GdipCreateFont(ff, 11.5f, FontStyleBold, UnitPixel, &f_btn);
+
+    // Close button
+    g_about_btns[2] = (RECT){ w - 34, 10, w - 10, 34 };
+    if (g_about_hover == 2) {
+        gp_round_rect(g, (REAL)(w - 34), 10.0f, 24.0f, 24.0f, 4.0f, ARGB_MAKE(255, 196, 24, 48), 0, 0);
+    }
+    {
+        REAL cx = (REAL)(w - 22), cy = 22.0f;
+        GpPen *xp = make_pen(ARGB_MAKE(255, 220, 216, 224), 1.4f);
+        GdipDrawLine(g, xp, cx - 4.0f, cy - 4.0f, cx + 4.0f, cy + 4.0f);
+        GdipDrawLine(g, xp, cx + 4.0f, cy - 4.0f, cx - 4.0f, cy + 4.0f);
+        GdipDeletePen(xp);
+    }
+
+    // Ruby crystal icon + title + version
+    draw_ruby_crystal_mark(g, (REAL)w * 0.5f, 46.0f, 26.0f);
+    gp_text(g, L"Blood Player", f_title, (RectF){ 20.0f, 78.0f, (REAL)(w - 40), 26.0f },
+            StringAlignmentCenter, ARGB_MAKE(255, 244, 240, 246));
+    gp_text(g, L"v" BP_VERSION L"  •  Blood + Win32 + libmpv", f_ver,
+            (RectF){ 20.0f, 104.0f, (REAL)(w - 40), 20.0f },
+            StringAlignmentCenter, ARGB_MAKE(255, 168, 160, 174));
+    gp_text(g, TW(L"Reproductor nativo ultraligero con Borderless Fullscreen y RTX VSR.",
+                  L"Ultra-lightweight native player with Borderless Fullscreen & RTX VSR."),
+            f_desc, (RectF){ 20.0f, 128.0f, (REAL)(w - 40), 20.0f },
+            StringAlignmentCenter, ARGB_MAKE(255, 140, 134, 146));
+
+    // Action buttons: Check for Updates + Install Update (when available)
+    int show_install = (g_upd_state == 3);
+    int by = 166;
+    if (show_install) {
+        g_about_btns[0] = (RECT){ 24, by, w / 2 - 6, by + 32 };
+        g_about_btns[1] = (RECT){ w / 2 + 6, by, w - 24, by + 32 };
+    } else {
+        g_about_btns[0] = (RECT){ (w - 200) / 2, by, (w + 200) / 2, by + 32 };
+        g_about_btns[1] = (RECT){ 0, 0, 0, 0 };
+    }
+
+    // Check button
+    {
+        RECT r = g_about_btns[0];
+        ARGB bg = (g_about_hover == 0) ? ARGB_MAKE(255, 48, 36, 44) : ARGB_MAKE(255, 32, 26, 32);
+        gp_round_rect(g, (REAL)r.left, (REAL)r.top, (REAL)(r.right - r.left), (REAL)(r.bottom - r.top),
+                      6.0f, bg, ARGB_MAKE(255, 62, 50, 58), 1.0f);
+        gp_text(g, TW(L"Buscar actualizaciones", L"Check for Updates"), f_btn,
+                (RectF){ (REAL)r.left, (REAL)r.top + 0.5f, (REAL)(r.right - r.left), (REAL)(r.bottom - r.top) },
+                StringAlignmentCenter, ARGB_MAKE(255, 236, 232, 240));
+    }
+    if (show_install) {
+        RECT r = g_about_btns[1];
+        ARGB bg = (g_about_hover == 1) ? ARGB_MAKE(255, 236, 28, 60) : ARGB_MAKE(255, 206, 18, 48);
+        gp_round_rect(g, (REAL)r.left, (REAL)r.top, (REAL)(r.right - r.left), (REAL)(r.bottom - r.top),
+                      6.0f, bg, ARGB_MAKE(255, 255, 96, 122), 1.0f);
+        gp_text(g, TW(L"Instalar actualización", L"Install Update"), f_btn,
+                (RectF){ (REAL)r.left, (REAL)r.top + 0.5f, (REAL)(r.right - r.left), (REAL)(r.bottom - r.top) },
+                StringAlignmentCenter, ARGB_MAKE(255, 255, 255, 255));
+    }
+
+    // Status text & download progress bar
+    if (g_upd_state == 4) {
+        wchar_t pbuf[64];
+        swprintf(pbuf, 64, TW(L"Descargando actualización... %d%%", L"Downloading update... %d%%"),
+                 (int)round(g_upd_prog * 100.0));
+        gp_text(g, pbuf, f_desc, (RectF){ 24.0f, 208.0f, (REAL)(w - 48), 18.0f },
+                StringAlignmentCenter, ARGB_MAKE(255, 232, 228, 236));
+        REAL pw = (REAL)(w - 48);
+        gp_round_rect(g, 24.0f, 232.0f, pw, 6.0f, 3.0f, ARGB_MAKE(255, 48, 28, 34), 0, 0);
+        if (g_upd_prog > 0.01) {
+            gp_round_rect(g, 24.0f, 232.0f, (REAL)(pw * g_upd_prog), 6.0f, 3.0f, ARGB_MAKE(255, 224, 24, 56), 0, 0);
+        }
+    } else if (g_upd_msg[0] != 0) {
+        ARGB scol = (g_upd_state == 3) ? ARGB_MAKE(255, 245, 56, 88) : ARGB_MAKE(255, 178, 172, 184);
+        gp_text(g, g_upd_msg, f_desc, (RectF){ 24.0f, 212.0f, (REAL)(w - 48), 22.0f },
+                StringAlignmentCenter, scol);
+    }
+
+    GdipDeleteFont(f_title); GdipDeleteFont(f_ver); GdipDeleteFont(f_desc); GdipDeleteFont(f_btn);
+    GdipDeleteFontFamily(ff); GdipDeleteFontFamily(ff_m);
+    GdipDeleteGraphics(g);
+
+    BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old_bmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    EndPaint(hwnd, &ps);
+}
+
+static LRESULT CALLBACK about_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_PAINT: paint_about_window(hwnd); return 0;
+    case WM_ERASEBKGND: return 1;
+    case WM_MOUSEMOVE: {
+        POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        int nh = -1;
+        for (int i = 0; i < 3; i++) if (PtInRect(&g_about_btns[i], pt)) { nh = i; break; }
+        if (nh != g_about_hover) { g_about_hover = nh; InvalidateRect(hwnd, NULL, FALSE); }
+        return 0;
+    }
+    case WM_LBUTTONDOWN: {
+        POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        if (PtInRect(&g_about_btns[2], pt)) { DestroyWindow(hwnd); return 0; }
+        if (PtInRect(&g_about_btns[0], pt) && g_upd_state != 1 && g_upd_state != 4) {
+            g_upd_state = 1;
+            wcsncpy_s(g_upd_msg, 160, TW(L"Buscando actualizaciones...", L"Checking for updates..."), _TRUNCATE);
+            InvalidateRect(hwnd, NULL, FALSE);
+            CreateThread(NULL, 0, check_update_thread, NULL, 0, NULL);
+            return 0;
+        }
+        if (g_upd_state == 3 && PtInRect(&g_about_btns[1], pt)) {
+            if (strstr(g_upd_url, "-setup.exe") != NULL) {
+                g_upd_state = 4;
+                g_upd_prog = 0.0;
+                InvalidateRect(hwnd, NULL, FALSE);
+                CreateThread(NULL, 0, download_update_thread, NULL, 0, NULL);
+            } else {
+                ShellExecuteA(NULL, "open", g_upd_url, NULL, NULL, SW_SHOWNORMAL);
+            }
+            return 0;
+        }
+        return 0;
+    }
+    case WM_KEYDOWN:
+        if (wp == VK_ESCAPE) DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        g_about_hwnd = NULL;
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
 void rvp_show_about(void) {
-    MessageBoxW(g_hwnd,
-                TW(L"Blood Player v0.1.0\n\nReproductor nativo escrito en Blood + Win32 + GDI+ + libmpv.\nBorderless Fullscreen instantáneo (0 ms) + RTX VSR.",
-                   L"Blood Player v0.1.0\n\nNative video player written in Blood + Win32 + GDI+ + libmpv.\nInstant Borderless Fullscreen (0 ms) + RTX VSR."),
-                TW(L"Acerca de Blood Player", L"About Blood Player"), MB_OK | MB_ICONINFORMATION);
+    if (g_about_hwnd && IsWindow(g_about_hwnd)) {
+        SetForegroundWindow(g_about_hwnd);
+        return;
+    }
+    g_upd_state = 0;
+    g_upd_msg[0] = 0;
+    g_upd_prog = 0.0;
+
+    HINSTANCE hinst = GetModuleHandleW(NULL);
+    WNDCLASSEXW wc = { sizeof(WNDCLASSEXW) };
+    wc.lpfnWndProc = about_wnd_proc;
+    wc.hInstance = hinst;
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.lpszClassName = L"BloodPlayerAbout";
+    RegisterClassExW(&wc);
+
+    int sw = 420, sh = 264;
+    RECT pr;
+    GetWindowRect(g_hwnd, &pr);
+    int px = pr.left + ((pr.right - pr.left) - sw) / 2;
+    int py = pr.top + ((pr.bottom - pr.top) - sh) / 2;
+    g_about_hwnd = CreateWindowExW(
+        WS_EX_TOOLWINDOW, L"BloodPlayerAbout", L"About Blood Player",
+        WS_POPUP | WS_VISIBLE,
+        px, py, sw, sh, g_hwnd, NULL, hinst, NULL);
+    if (g_about_hwnd) {
+        int corner = 2; // DWMWCP_ROUND
+        DwmSetWindowAttribute(g_about_hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
+        ShowWindow(g_about_hwnd, SW_SHOW);
+        UpdateWindow(g_about_hwnd);
+    }
 }
 
 void rvp_shutdown(void) {
     save_config();
+    if (g_about_hwnd) {
+        DestroyWindow(g_about_hwnd);
+        g_about_hwnd = NULL;
+    }
     if (g_settings_hwnd) {
         DestroyWindow(g_settings_hwnd);
         g_settings_hwnd = NULL;
