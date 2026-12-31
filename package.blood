@@ -1,0 +1,22 @@
+Package {
+    name: "rvp_blood"
+    version: "0.1.0"
+    entry: "rvp_blood.main"
+    windows: Windows {
+        icon: "assets/blood-player.ico"
+        product: "Blood Player"
+        description: "Minimalist native video player written in Blood + libmpv"
+        company: "KurosagiStar"
+        copyright: "GPL-3.0-or-later"
+    }
+    ffi: Ffi {
+        symbols: ["rvp_*"]
+        windows: Link {
+            c_sources: ["native/win32_bridge.c"]
+            include_dirs: ["vendor/libmpv/include"]
+            libs: ["mpv", "user32", "gdi32", "gdiplus", "comdlg32", "shell32", "dwmapi", "winmm"]
+            lib_dirs: ["vendor/libmpv"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    }
+}

@@ -1,0 +1,154 @@
+namespace rvp_blood
+
+extern service Native {
+    fn init(w: i32, h: i32) -> i32 = "rvp_init"
+    fn poll_event() -> i32 = "rvp_poll_event"
+    fn sync_ui(shuffle: i32, repeat: i32, rtx: i32) = "rvp_sync_ui"
+    fn toggle_fullscreen() = "rvp_toggle_fullscreen"
+    fn toggle_ontop() = "rvp_toggle_ontop"
+    fn mpv_cmd1(a: std.ffi.CStr) = "rvp_mpv_cmd1"
+    fn mpv_cmd2(a: std.ffi.CStr, b: std.ffi.CStr) = "rvp_mpv_cmd2"
+    fn mpv_cmd3(a: std.ffi.CStr, b: std.ffi.CStr, c: std.ffi.CStr) = "rvp_mpv_cmd3"
+    fn mpv_set_str(prop: std.ffi.CStr, val: std.ffi.CStr) = "rvp_mpv_set_str"
+    fn osd(text: std.ffi.CStr) = "rvp_osd"
+    fn open_file_dialog(kind: i32) -> i32 = "rvp_open_file_dialog"
+    fn load_last_path(kind: i32) = "rvp_load_last_path"
+    fn open_audio_sync() = "rvp_open_audio_sync"
+    fn open_settings() = "rvp_open_settings"
+    fn seek_step(dir: i32) = "rvp_seek_step"
+    fn show_about() = "rvp_show_about"
+    fn shutdown() = "rvp_shutdown"
+}
+
+struct PlayerState {
+    shuffle: bool = false
+    repeat: bool = false
+    rtx: bool = false
+    speed_step: i32 = 10
+    aspect_idx: i32 = 0
+}
+
+fn apply_rtx(enabled: bool) needs { Native } {
+    if enabled {
+        Native.mpv_set_str(c"vf", c"d3d11vpp=scaling-mode=nvidia:scale=2.0")
+        Native.osd(c"RTX Video Super Resolution: ON")
+    } else {
+        Native.mpv_set_str(c"vf", c"")
+        Native.osd(c"RTX Video Super Resolution: OFF")
+    }
+}
+
+fn apply_aspect(idx: i32) needs { Native } {
+    match idx {
+        0 => {
+            Native.mpv_set_str(c"video-aspect-override", c"-1")
+            Native.osd(c"Aspect: Auto")
+        }
+        1 => {
+            Native.mpv_set_str(c"video-aspect-override", c"16:9")
+            Native.osd(c"Aspect: 16:9")
+        }
+        2 => {
+            Native.mpv_set_str(c"video-aspect-override", c"4:3")
+            Native.osd(c"Aspect: 4:3")
+        }
+        _ => {
+            Native.mpv_set_str(c"video-aspect-override", c"21:9")
+            Native.osd(c"Aspect: 21:9")
+        }
+    }
+}
+
+fn run_loop() needs { Native } {
+    let st = PlayerState {}
+    loop () {
+        let ev = Native.poll_event()
+        if ev == 0 {
+            continue()
+        }
+        if ev == 1 {
+            break
+        }
+        match ev {
+            2 => Native.mpv_cmd2(c"cycle", c"pause")
+            3 => Native.mpv_cmd3(c"seek", c"-30", c"relative")
+            4 => Native.mpv_cmd3(c"seek", c"30", c"relative")
+            5 => {
+                st.shuffle = !st.shuffle
+                Native.sync_ui(if st.shuffle { 1 } else { 0 }, if st.repeat { 1 } else { 0 }, if st.rtx { 1 } else { 0 })
+                Native.osd(if st.shuffle { c"Shuffle: ON" } else { c"Shuffle: OFF" })
+            }
+            6 => {
+                st.repeat = !st.repeat
+                Native.mpv_set_str(c"loop-file", if st.repeat { c"inf" } else { c"no" })
+                Native.sync_ui(if st.shuffle { 1 } else { 0 }, if st.repeat { 1 } else { 0 }, if st.rtx { 1 } else { 0 })
+                Native.osd(if st.repeat { c"Repeat: ON" } else { c"Repeat: OFF" })
+            }
+            7 => {
+                st.rtx = !st.rtx
+                apply_rtx(st.rtx)
+                Native.sync_ui(if st.shuffle { 1 } else { 0 }, if st.repeat { 1 } else { 0 }, if st.rtx { 1 } else { 0 })
+            }
+            8 => Native.mpv_cmd2(c"cycle", c"mute")
+            9 => Native.toggle_fullscreen()
+            10 => {
+                if Native.open_file_dialog(0) == 1 {
+                    Native.load_last_path(0)
+                }
+            }
+            11 => {
+                if Native.open_file_dialog(1) == 1 {
+                    Native.load_last_path(1)
+                    Native.osd(c"External audio loaded")
+                }
+            }
+            12 => {
+                if Native.open_file_dialog(2) == 1 {
+                    Native.load_last_path(2)
+                    Native.osd(c"Subtitle loaded")
+                }
+            }
+            13 => Native.mpv_cmd2(c"cycle", c"sub-visibility")
+            14 => Native.open_audio_sync()
+            17 => Native.seek_step(-1)
+            18 => Native.seek_step(1)
+            19 => Native.mpv_cmd3(c"add", c"volume", c"5")
+            20 => Native.mpv_cmd3(c"add", c"volume", c"-5")
+            22 => Native.load_last_path(0)
+            23 => Native.mpv_cmd1(c"stop")
+            24 => {
+                Native.mpv_cmd3(c"add", c"speed", c"-0.1")
+                Native.osd(c"Speed -0.1x")
+            }
+            25 => {
+                Native.mpv_set_str(c"speed", c"1.0")
+                Native.osd(c"Speed: 1.0x")
+            }
+            26 => {
+                Native.mpv_cmd3(c"add", c"speed", c"0.1")
+                Native.osd(c"Speed +0.1x")
+            }
+            27 => {
+                st.aspect_idx = (st.aspect_idx + 1) % 4
+                apply_aspect(st.aspect_idx)
+            }
+            28 => Native.toggle_ontop()
+            29 => Native.show_about()
+            30 => Native.open_settings()
+            _ => {}
+        }
+        continue()
+    }
+}
+
+pub fn main() -> u8 {
+    provide { Native } {
+        let rc = Native.init(1100, 680)
+        if rc != 0 {
+            return 1
+        }
+        run_loop()
+        Native.shutdown()
+    }
+    0
+}

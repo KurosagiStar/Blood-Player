@@ -1,0 +1,9 @@
+target/
+vendor/libmpv/*.dll
+vendor/libmpv/*.lib
+vendor/libmpv/*.a
+vendor/libmpv/*.def
+vendor/libmpv/*.7z
+.blood/
+*.exe
+*.zip
