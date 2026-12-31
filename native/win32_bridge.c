@@ -229,7 +229,7 @@ static int g_set_hover = -1;
 static RECT g_set_rows[9]; // 8 rows + Close
 
 // About & Auto-Updater window state
-#define BP_VERSION "0.1.2"
+#define BP_VERSION "0.1.3"
 static HWND g_about_hwnd = NULL;
 static int g_about_hover = -1;
 static RECT g_about_btns[3]; // Check, Install, Close
@@ -2341,7 +2341,23 @@ static DWORD WINAPI download_update_thread(LPVOID param) {
     CloseHandle(pi.hThread);
     if (ec == 0) {
         g_upd_prog = 1.0;
-        ShellExecuteA(NULL, "open", dest, NULL, NULL, SW_SHOWNORMAL);
+        save_config();
+        wchar_t exe_path[MAX_PATH] = {0};
+        GetModuleFileNameW(NULL, exe_path, MAX_PATH);
+        wchar_t *slash = wcsrchr(exe_path, L'\\');
+        if (slash) *slash = L'\0';
+        wchar_t wdest[MAX_PATH] = {0};
+        MultiByteToWideChar(CP_UTF8, 0, dest, -1, wdest, MAX_PATH);
+        wchar_t launch_cmd[MAX_PATH * 3];
+        // NSIS requires /D= to be the last parameter and unquoted
+        swprintf(launch_cmd, MAX_PATH * 3, L"\"%s\" /S /D=%s", wdest, exe_path);
+        STARTUPINFOW lsi = { sizeof(STARTUPINFOW) };
+        PROCESS_INFORMATION lpi = {0};
+        if (CreateProcessW(NULL, launch_cmd, NULL, NULL, FALSE, 0, NULL, NULL, &lsi, &lpi)) {
+            CloseHandle(lpi.hProcess);
+            CloseHandle(lpi.hThread);
+            ExitProcess(0);
+        }
         push_event(EV_QUIT, 0);
     } else {
         g_upd_state = 5;

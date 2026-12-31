@@ -7,7 +7,7 @@ ManifestDPIAware true
 !include "FileFunc.nsh"
 
 !define APP_NAME "Blood Player"
-!define APP_VERSION "0.1.2"
+!define APP_VERSION "0.1.3"
 !define APP_KEY "Software\BloodPlayer"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\BloodPlayer"
 
@@ -17,11 +17,11 @@ InstallDir "$LOCALAPPDATA\Programs\BloodPlayer"
 InstallDirRegKey HKCU "${APP_KEY}" "InstallDir"
 BrandingText "${APP_NAME} ${APP_VERSION}"
 
-VIProductVersion "0.1.2.0"
+VIProductVersion "0.1.3.0"
 VIAddVersionKey "ProductName" "${APP_NAME}"
 VIAddVersionKey "ProductVersion" "${APP_VERSION}"
 VIAddVersionKey "FileDescription" "Blood Player Installer"
-VIAddVersionKey "FileVersion" "0.1.2.0"
+VIAddVersionKey "FileVersion" "0.1.3.0"
 VIAddVersionKey "LegalCopyright" "GPL-3.0-or-later"
 
 !define MUI_ICON "..\assets\blood-player.ico"
@@ -57,6 +57,8 @@ VIAddVersionKey "LegalCopyright" "GPL-3.0-or-later"
 
 Section "Blood Player" SecMain
     SectionIn RO
+    IfSilent 0 +2
+        Sleep 500
     SetOutPath "$INSTDIR"
     File "..\target\BloodPlayer.exe"
     File "..\vendor\libmpv\libmpv-2.dll"
@@ -111,6 +113,11 @@ SectionEnd
 Section /o "Acceso directo en el Escritorio" SecDesktop
     CreateShortcut "$DESKTOP\Blood Player.lnk" "$INSTDIR\BloodPlayer.exe"
 SectionEnd
+
+Function .onInstSuccess
+    IfSilent 0 +2
+        Exec '"$INSTDIR\BloodPlayer.exe"'
+FunctionEnd
 
 Section "Uninstall"
     Delete "$INSTDIR\BloodPlayer.exe"
