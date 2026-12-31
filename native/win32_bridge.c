@@ -229,7 +229,7 @@ static int g_set_hover = -1;
 static RECT g_set_rows[9]; // 8 rows + Close
 
 // About & Auto-Updater window state
-#define BP_VERSION "0.1.1"
+#define BP_VERSION "0.1.2"
 static HWND g_about_hwnd = NULL;
 static int g_about_hover = -1;
 static RECT g_about_btns[3]; // Check, Install, Close
@@ -325,9 +325,47 @@ static void apply_sub_size(void) {
     mpv_set_property(g_mpv, "sub-scale", MPV_FORMAT_DOUBLE, &sc);
 }
 
-static void apply_normalizer(void) {
+static void apply_audio_chain(int reload_ao) {
     if (!g_mpv) return;
-    mpv_set_property_string(g_mpv, "af", g_normalizer ? "lavfi=[dynaudnorm=f=150:g=15]" : "");
+    const char *spk_names[6] = { "auto-safe", "mono", "stereo", "2.1", "5.1", "7.1" };
+    const char *lavfi_ch[6]  = { "", "aformat=channel_layouts=mono", "aformat=channel_layouts=stereo",
+                                 "aformat=channel_layouts=2.1", "aformat=channel_layouts=5.1",
+                                 "aformat=channel_layouts=7.1" };
+    mpv_set_property_string(g_mpv, "audio-channels", spk_names[g_speaker_mode]);
+
+    char af[256] = {0};
+    const char *ch_f = lavfi_ch[g_speaker_mode];
+    if (ch_f[0] != 0 && g_normalizer) {
+        snprintf(af, sizeof(af), "lavfi=[%s,dynaudnorm=f=150:g=15]", ch_f);
+    } else if (ch_f[0] != 0) {
+        snprintf(af, sizeof(af), "lavfi=[%s]", ch_f);
+    } else if (g_normalizer) {
+        snprintf(af, sizeof(af), "lavfi=[dynaudnorm=f=150:g=15]");
+    }
+    mpv_set_property_string(g_mpv, "af", af);
+    if (reload_ao) {
+        const char *args[] = { "ao-reload", NULL };
+        mpv_command(g_mpv, args);
+    }
+}
+
+static void apply_normalizer(void) {
+    apply_audio_chain(0);
+}
+
+static void set_speaker_mode(int mode) {
+    g_speaker_mode = mode;
+    apply_audio_chain(1);
+    save_config();
+    const char *labels_es[6] = { "Modo de salida: Auto", "Modo de salida: Mono", "Modo de salida: Estereo",
+                                 "Modo de salida: 2.1", "Modo de salida: 5.1 Envolvente", "Modo de salida: 7.1 Envolvente" };
+    const char *labels_en[6] = { "Output Mode: Auto", "Output Mode: Mono", "Output Mode: Stereo",
+                                 "Output Mode: 2.1", "Output Mode: 5.1 Surround", "Output Mode: 7.1 Surround" };
+    if (g_mpv) {
+        const char *msg = g_lang_es ? labels_es[mode] : labels_en[mode];
+        const char *args[] = { "show-text", msg, "2000", NULL };
+        mpv_command(g_mpv, args);
+    }
 }
 
 void rvp_seek_step(int32_t dir) {
@@ -1358,12 +1396,12 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case CMD_ABOUT: push_event(EV_ABOUT, 0); break;
         case CMD_SETTINGS: push_event(EV_SETTINGS, 0); break;
         case CMD_EXIT: push_event(EV_QUIT, 0); break;
-        case CMD_SPEAKER_AUTO:   g_speaker_mode = 0; if (g_mpv) mpv_set_property_string(g_mpv, "audio-channels", "auto-safe"); save_config(); break;
-        case CMD_SPEAKER_MONO:   g_speaker_mode = 1; if (g_mpv) mpv_set_property_string(g_mpv, "audio-channels", "mono"); save_config(); break;
-        case CMD_SPEAKER_STEREO: g_speaker_mode = 2; if (g_mpv) mpv_set_property_string(g_mpv, "audio-channels", "stereo"); save_config(); break;
-        case CMD_SPEAKER_21:     g_speaker_mode = 3; if (g_mpv) mpv_set_property_string(g_mpv, "audio-channels", "2.1"); save_config(); break;
-        case CMD_SPEAKER_51:     g_speaker_mode = 4; if (g_mpv) mpv_set_property_string(g_mpv, "audio-channels", "5.1"); save_config(); break;
-        case CMD_SPEAKER_71:     g_speaker_mode = 5; if (g_mpv) mpv_set_property_string(g_mpv, "audio-channels", "7.1"); save_config(); break;
+        case CMD_SPEAKER_AUTO:   set_speaker_mode(0); break;
+        case CMD_SPEAKER_MONO:   set_speaker_mode(1); break;
+        case CMD_SPEAKER_STEREO: set_speaker_mode(2); break;
+        case CMD_SPEAKER_21:     set_speaker_mode(3); break;
+        case CMD_SPEAKER_51:     set_speaker_mode(4); break;
+        case CMD_SPEAKER_71:     set_speaker_mode(5); break;
         }
         return 0;
     }
@@ -1813,10 +1851,7 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             return 0;
         }
         if (PtInRect(&g_set_rows[2], pt)) {
-            g_speaker_mode = (g_speaker_mode + 1) % 6;
-            const char *spk_names[6] = { "auto-safe", "mono", "stereo", "2.1", "5.1", "7.1" };
-            if (g_mpv) mpv_set_property_string(g_mpv, "audio-channels", spk_names[g_speaker_mode]);
-            save_config();
+            set_speaker_mode((g_speaker_mode + 1) % 6);
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
         }
