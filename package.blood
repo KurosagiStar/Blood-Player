@@ -1,11 +1,11 @@
 Package {
     name: "rvp_blood"
-    version: "0.1.3"
+    version: "0.2.0"
     entry: "rvp_blood.main"
     windows: Windows {
         icon: "assets/blood-player.ico"
-        product: "Blood Player"
-        description: "Minimalist native video player written in Blood + libmpv"
+        product: "Bloody Player"
+        description: "Minimalist native video and audio player written in Blood + libmpv"
         company: "KurosagiStar"
         copyright: "GPL-3.0-or-later"
     }

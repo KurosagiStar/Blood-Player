@@ -208,6 +208,10 @@ static DWORD g_prev_style = 0;
 
 static int g_playing = 0;
 static int g_has_media = 0;
+static int g_audio_mode = 0;
+static int g_has_cover_art = 0;
+static wchar_t g_track_title[256] = L"";
+static wchar_t g_track_artist[256] = L"Bloody Audio";
 static int g_muted = 0;
 static int g_shuffle = 0;
 static int g_repeat = 0;
@@ -229,7 +233,7 @@ static int g_set_hover = -1;
 static RECT g_set_rows[9]; // 8 rows + Close
 
 // About & Auto-Updater window state
-#define BP_VERSION "0.1.3"
+#define BP_VERSION "0.2.0"
 static HWND g_about_hwnd = NULL;
 static int g_about_hover = -1;
 static RECT g_about_btns[3]; // Check, Install, Close
@@ -438,6 +442,28 @@ static void compute_layout(int w, int h) {
         g_btn_rects[BTN_WIN_MIN]   = (RECT){ 0, 0, 0, 0 };
     }
 
+    if (g_audio_mode) {
+        // Compact vertical Music Card layout
+        int cx = w / 2;
+        int seek_y = h - 164;
+        g_seek_rect = (RECT){ 24, seek_y, w - 24, seek_y + 18 };
+
+        int cy = h - 98;
+        g_btn_rects[BTN_PLAY]    = (RECT){ cx - 26,  cy - 26, cx + 26,  cy + 26 };
+        g_btn_rects[BTN_PREV]    = (RECT){ cx - 78,  cy - 17, cx - 44,  cy + 17 };
+        g_btn_rects[BTN_NEXT]    = (RECT){ cx + 44,  cy - 17, cx + 78,  cy + 17 };
+        g_btn_rects[BTN_SHUFFLE] = (RECT){ cx - 126, cy - 17, cx - 92,  cy + 17 };
+        g_btn_rects[BTN_REPEAT]  = (RECT){ cx + 92,  cy - 17, cx + 126, cy + 17 };
+
+        int by = h - 46;
+        g_vol_rect             = (RECT){ cx - 72, by + 5, cx + 72, by + 21 };
+        g_btn_rects[BTN_MUTE]  = (RECT){ cx - 102, by, cx - 76, by + 26 };
+        g_btn_rects[BTN_AUDIO] = (RECT){ 0, 0, 0, 0 };
+        g_btn_rects[BTN_RTX]   = (RECT){ 0, 0, 0, 0 };
+        g_btn_rects[BTN_SUBS]  = (RECT){ 0, 0, 0, 0 };
+        return;
+    }
+
     int bar_y = h - BAR_HEIGHT;
     g_seek_rect = (RECT){ 20, bar_y + 8, w - 186, bar_y + 24 };
     g_btn_rects[BTN_MUTE] = (RECT){ w - 174, bar_y + 4, w - 146, bar_y + 28 };
@@ -468,9 +494,21 @@ static void layout_children(void) {
     int bh = g_bar_visible ? BAR_HEIGHT : 0;
     int vid_h = h - th - bh;
     if (vid_h < 1) vid_h = 1;
-    if (g_has_media) {
+    if (g_has_media && !g_audio_mode) {
+        SetWindowRgn(g_video_hwnd, NULL, FALSE);
         SetWindowPos(g_video_hwnd, NULL, 0, th, w, vid_h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    } else if (g_has_media && g_audio_mode && g_has_cover_art) {
+        int art_sz = w - 84;
+        if (art_sz > h - th - 260) art_sz = h - th - 260;
+        if (art_sz < 140) art_sz = 140;
+        int ax = (w - art_sz) / 2;
+        int ay = th + 20;
+        int inner = art_sz - 2;
+        HRGN rgn = CreateRoundRectRgn(0, 0, inner + 1, inner + 1, 22, 22);
+        SetWindowRgn(g_video_hwnd, rgn, TRUE);
+        SetWindowPos(g_video_hwnd, NULL, ax + 1, ay + 1, inner, inner, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     } else {
+        SetWindowRgn(g_video_hwnd, NULL, FALSE);
         SetWindowPos(g_video_hwnd, NULL, 0, th, 1, 1, SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW);
     }
     InvalidateRect(g_hwnd, NULL, FALSE);
@@ -509,6 +547,89 @@ static void format_time(double secs, wchar_t *buf, size_t n) {
     int m = (s % 3600) / 60;
     int sec = s % 60;
     swprintf(buf, n, L"%02d:%02d:%02d", h, m, sec);
+}
+
+static void format_time_short(double secs, wchar_t *buf, size_t n) {
+    if (secs < 0 || !isfinite(secs)) secs = 0;
+    int s = (int)secs;
+    int h = s / 3600;
+    int m = (s % 3600) / 60;
+    int sec = s % 60;
+    if (h > 0) swprintf(buf, n, L"%d:%02d:%02d", h, m, sec);
+    else swprintf(buf, n, L"%02d:%02d", m, sec);
+}
+
+static GpPen *make_pen(ARGB color, REAL width);
+static void gp_round_rect(GpGraphics *g, REAL x, REAL y, REAL w, REAL h, REAL r, ARGB fill, ARGB border, REAL bw);
+static void gp_circle(GpGraphics *g, REAL cx, REAL cy, REAL rad, ARGB fill, ARGB border, REAL bw);
+
+static void draw_audio_diamond_art(GpGraphics *g, REAL ax, REAL ay, REAL aw, REAL ah) {
+    gp_round_rect(g, ax, ay, aw, ah, 12.0f, ARGB_MAKE(255, 13, 11, 15), ARGB_MAKE(255, 52, 42, 50), 1.2f);
+
+    REAL cx = ax + aw * 0.5f;
+    REAL cy = ay + ah * 0.5f;
+    DWORD now = GetTickCount();
+    double tsec = (double)now / 1000.0;
+
+    // Symmetric crimson spectrum bars radiating to left & right of diamond
+    int side_bars = 11;
+    for (int side = -1; side <= 1; side += 2) {
+        for (int i = 0; i < side_bars; i++) {
+            REAL bx = cx + (REAL)side * (48.0f + i * 5.8f);
+            if (bx < ax + 12.0f || bx > ax + aw - 12.0f) continue;
+            double falloff = 1.0 - ((double)i / (double)side_bars) * 0.78;
+            double wave = g_playing
+                ? (0.35 + 0.65 * fabs(sin(tsec * (4.5 + (i % 4) * 1.1) + i * 0.7 * side)))
+                : (0.28 + 0.45 * fabs(sin(i * 0.85 + 0.6)));
+            REAL hh = (REAL)(falloff * wave * 34.0);
+            if (hh < 2.5f) hh = 2.5f;
+            int alpha = (int)(110 + falloff * 135);
+            gp_round_rect(g, bx - 1.3f, cy - hh, 2.6f, hh * 2.0f, 1.3f,
+                          ARGB_MAKE(alpha, 224, 24, 56), 0, 0);
+        }
+    }
+
+    // Faceted Ruby Diamond (center)
+    REAL s = 46.0f;
+    PointF pTopL = { cx - s * 0.55f, cy - s * 0.58f };
+    PointF pTopR = { cx + s * 0.55f, cy - s * 0.58f };
+    PointF pMidL = { cx - s * 0.96f, cy - s * 0.12f };
+    PointF pMidR = { cx + s * 0.96f, cy - s * 0.12f };
+    PointF pMidC = { cx, cy - s * 0.12f };
+    PointF pBot  = { cx, cy + s * 0.94f };
+
+    PointF crown[4] = { pTopL, pTopR, pMidR, pMidL };
+    PointF leftF[3] = { pMidL, pMidC, pBot };
+    PointF rightF[3] = { pMidC, pMidR, pBot };
+    PointF topMid[3] = { pTopL, pTopR, pMidC };
+
+    GpSolidFill *b1 = NULL, *b2 = NULL, *b3 = NULL, *b4 = NULL;
+    GdipCreateSolidFill(ARGB_MAKE(255, 220, 22, 54), &b1);
+    GdipCreateSolidFill(ARGB_MAKE(255, 178, 14, 42), &b2);
+    GdipCreateSolidFill(ARGB_MAKE(255, 128, 8, 28), &b3);
+    GdipCreateSolidFill(ARGB_MAKE(255, 246, 56, 86), &b4);
+
+    GdipFillPolygon(g, b1, crown, 4, FillModeAlternate);
+    GdipFillPolygon(g, b2, leftF, 3, FillModeAlternate);
+    GdipFillPolygon(g, b3, rightF, 3, FillModeAlternate);
+    GdipFillPolygon(g, b4, topMid, 3, FillModeAlternate);
+    GdipDeleteBrush(b1); GdipDeleteBrush(b2); GdipDeleteBrush(b3); GdipDeleteBrush(b4);
+
+    GpPen *hi = make_pen(ARGB_MAKE(165, 255, 154, 172), 1.2f);
+    GdipDrawLine(g, hi, pTopL.X, pTopL.Y, pTopR.X, pTopR.Y);
+    GdipDrawLine(g, hi, pMidL.X, pMidL.Y, pMidR.X, pMidR.Y);
+    GdipDrawLine(g, hi, pTopL.X, pTopL.Y, pMidC.X, pMidC.Y);
+    GdipDrawLine(g, hi, pTopR.X, pTopR.Y, pMidC.X, pMidC.Y);
+    GdipDrawLine(g, hi, pMidC.X, pMidC.Y, pBot.X, pBot.Y);
+    GdipDeletePen(hi);
+
+    // Sleek musical note overlaid on right-center of diamond
+    GpPen *np = make_pen(ARGB_MAKE(245, 255, 225, 230), 3.4f);
+    GdipDrawLine(g, np, cx + 16.0f, cy - 34.0f, cx + 16.0f, cy + 6.0f);
+    PointF flag[3] = { { cx + 16.0f, cy - 34.0f }, { cx + 30.0f, cy - 22.0f }, { cx + 26.0f, cy - 8.0f } };
+    GdipDrawLines(g, np, flag, 3);
+    GdipDeletePen(np);
+    gp_circle(g, cx + 8.0f, cy + 8.0f, 8.5f, ARGB_MAKE(245, 255, 225, 230), ARGB_MAKE(255, 214, 16, 48), 1.5f);
 }
 
 // ===== GDI+ Drawing Primitives =====
@@ -797,7 +918,7 @@ static void paint_window(HWND hwnd) {
         GdipDeletePen(tsep);
 
         draw_ruby_crystal_mark(g, 21.0f, (REAL)th * 0.5f, 10.5f);
-        gp_text(g, L"Blood Player", f_title, (RectF){ 38.0f, 0.0f, 200.0f, (REAL)th },
+        gp_text(g, g_audio_mode ? L"Bloody Player Music" : L"Bloody Player", f_title, (RectF){ 38.0f, 0.0f, 220.0f, (REAL)th },
                 StringAlignmentNear, ARGB_MAKE(255, 228, 224, 228));
 
         // Window control buttons: -, [], X
@@ -827,13 +948,135 @@ static void paint_window(HWND hwnd) {
         }
     }
 
-    int bh = g_bar_visible ? BAR_HEIGHT : 0;
-    if (!g_has_media && h - th - bh > 120) {
-        draw_ruby_crystal_logo(g, w, th, h - th - bh);
-    }
+    if (g_audio_mode) {
+        // ===== Compact Audio Mode Card UI (centered title, no heart button) =====
+        GpSolidFill *card_bg = NULL;
+        GdipCreateSolidFill(ARGB_MAKE(255, 21, 18, 22), &card_bg);
+        GdipFillRectangle(g, card_bg, 0, (REAL)th, (REAL)w, (REAL)(h - th));
+        GdipDeleteBrush(card_bg);
 
-    // Bottom control bar (Flow concept)
-    if (g_bar_visible && h >= BAR_HEIGHT) {
+        // Centered square ruby diamond + animated waveform art card
+        int art_sz = w - 84;
+        if (art_sz > h - th - 260) art_sz = h - th - 260;
+        if (art_sz < 140) art_sz = 140;
+        REAL ax = ((REAL)w - (REAL)art_sz) * 0.5f;
+        REAL ay = (REAL)th + 20.0f;
+        if (g_has_cover_art) {
+            gp_round_rect(g, ax, ay, (REAL)art_sz, (REAL)art_sz, 12.0f,
+                          ARGB_MAKE(255, 13, 11, 15), ARGB_MAKE(255, 52, 42, 50), 1.2f);
+        } else {
+            draw_audio_diamond_art(g, ax, ay, (REAL)art_sz, (REAL)art_sz);
+        }
+
+        // Centered Song Title & Artist (NO like/heart button)
+        GpFont *f_song = NULL, *f_art = NULL;
+        GdipCreateFont(ff_ui, 19.0f, FontStyleBold, UnitPixel, &f_song);
+        GdipCreateFont(ff_ui, 13.0f, FontStyleRegular, UnitPixel, &f_art);
+        REAL ty = ay + (REAL)art_sz + 18.0f;
+        const wchar_t *show_title = g_track_title[0] ? g_track_title : L"Bloody Audio";
+        const wchar_t *show_artist = g_track_artist[0] ? g_track_artist : L"Bloody Audio";
+        gp_text(g, show_title, f_song, (RectF){ 20.0f, ty, (REAL)(w - 40), 26.0f },
+                StringAlignmentCenter, ARGB_MAKE(255, 244, 240, 246));
+        gp_text(g, show_artist, f_art, (RectF){ 20.0f, ty + 24.0f, (REAL)(w - 40), 20.0f },
+                StringAlignmentCenter, ARGB_MAKE(255, 146, 138, 152));
+        GdipDeleteFont(f_song);
+        GdipDeleteFont(f_art);
+
+        // Seek bar + left/right short times
+        REAL sx = (REAL)g_seek_rect.left;
+        REAL sw = (REAL)(g_seek_rect.right - g_seek_rect.left);
+        REAL sy = (REAL)g_seek_rect.top + 7.0f;
+        gp_round_rect(g, sx, sy, sw, 3.5f, 1.75f, ARGB_MAKE(255, 58, 28, 36), 0, 0);
+        double frac = (g_dur > 0.01) ? (g_pos / g_dur) : 0.0;
+        if (frac < 0.0) frac = 0.0;
+        if (frac > 1.0) frac = 1.0;
+        REAL fill_w = (REAL)(sw * frac);
+        if (fill_w > 1.0f) gp_round_rect(g, sx, sy, fill_w, 3.5f, 1.75f, ARGB_MAKE(255, 224, 24, 56), 0, 0);
+        gp_circle(g, sx + fill_w, sy + 1.75f, g_dragging_seek ? 6.5f : 5.5f,
+                  ARGB_MAKE(255, 224, 24, 56), ARGB_MAKE(255, 64, 54, 60), 1.6f);
+
+        wchar_t t1[32], t2[32];
+        format_time_short(g_pos, t1, 32);
+        format_time_short(g_dur, t2, 32);
+        gp_text(g, t1, f_dur, (RectF){ sx, sy + 10.0f, 80.0f, 18.0f },
+                StringAlignmentNear, ARGB_MAKE(255, 152, 146, 158));
+        gp_text(g, t2, f_dur, (RectF){ sx + sw - 80.0f, sy + 10.0f, 80.0f, 18.0f },
+                StringAlignmentFar, ARGB_MAKE(255, 152, 146, 158));
+
+        // Transport row: Shuffle, Prev, Play/Pause (crimson gradient, no glow), Next, Repeat
+        const int cbtns[4] = { BTN_SHUFFLE, BTN_PREV, BTN_NEXT, BTN_REPEAT };
+        for (int idx = 0; idx < 4; idx++) {
+            int b = cbtns[idx];
+            RECT r = g_btn_rects[b];
+            REAL bx = (r.left + r.right) * 0.5f;
+            REAL by = (r.top + r.bottom) * 0.5f;
+            int active = (b == BTN_SHUFFLE && g_shuffle) || (b == BTN_REPEAT && g_repeat);
+            int hov = (g_hover_btn == b), prs = (g_pressed_btn == b);
+            if (prs) gp_circle(g, bx, by, 16.0f, ARGB_MAKE(255, 48, 36, 44), 0, 0);
+            else if (hov) gp_circle(g, bx, by, 16.0f, ARGB_MAKE(255, 34, 28, 34), 0, 0);
+            ARGB ic = active ? ARGB_MAKE(255, 236, 36, 68)
+                    : (hov || prs ? ARGB_MAKE(255, 255, 255, 255) : ARGB_MAKE(255, 192, 188, 196));
+            REAL isz = 19.0f;
+            if (b == BTN_SHUFFLE) draw_icon_shuffle(g, bx - isz * 0.5f, by - isz * 0.5f, isz, ic);
+            else if (b == BTN_PREV) draw_icon_prev(g, bx - isz * 0.5f, by - isz * 0.5f, isz, ic);
+            else if (b == BTN_NEXT) draw_icon_next(g, bx - isz * 0.5f, by - isz * 0.5f, isz, ic);
+            else if (b == BTN_REPEAT) draw_icon_repeat(g, bx - isz * 0.5f, by - isz * 0.5f, isz, ic);
+        }
+        {
+            RECT r = g_btn_rects[BTN_PLAY];
+            REAL bx = (r.left + r.right) * 0.5f;
+            REAL by = (r.top + r.bottom) * 0.5f;
+            int prs = (g_pressed_btn == BTN_PLAY), hov = (g_hover_btn == BTN_PLAY);
+            REAL rad = (r.right - r.left) * 0.5f - (prs ? 0.8f : 0.0f);
+            ARGB cTop = prs ? ARGB_MAKE(255, 196, 18, 48)
+                      : (hov ? ARGB_MAKE(255, 248, 42, 76) : ARGB_MAKE(255, 236, 30, 64));
+            ARGB cBot = prs ? ARGB_MAKE(255, 134, 6, 28)
+                      : (hov ? ARGB_MAKE(255, 192, 14, 44) : ARGB_MAKE(255, 164, 8, 36));
+            PointF gp1 = { bx, by - rad }, gp2 = { bx, by + rad };
+            GpLineGradient *grad = NULL;
+            GdipCreateLineBrush(&gp1, &gp2, cTop, cBot, WrapModeTileFlipXY, &grad);
+            if (grad) {
+                GdipFillEllipse(g, grad, bx - rad, by - rad, rad * 2.0f, rad * 2.0f);
+                GdipDeleteBrush(grad);
+            }
+            GpPen *rim = make_pen(ARGB_MAKE(90, 255, 128, 150), 1.0f);
+            GdipDrawEllipse(g, rim, bx - rad, by - rad, rad * 2.0f, rad * 2.0f);
+            GdipDeletePen(rim);
+            REAL isz = 22.0f;
+            if (g_has_media && g_playing) draw_icon_pause(g, bx - isz * 0.5f, by - isz * 0.5f, isz, ARGB_MAKE(255, 255, 255, 255));
+            else draw_icon_play(g, bx, by, isz, ARGB_MAKE(255, 255, 255, 255));
+        }
+
+        // Bottom row: centered Mute + Volume slider
+        {
+            RECT r = g_btn_rects[BTN_MUTE];
+            REAL bx = (r.left + r.right) * 0.5f;
+            REAL by = (r.top + r.bottom) * 0.5f;
+            ARGB vc = g_muted ? ARGB_MAKE(255, 224, 24, 56)
+                    : (g_hover_btn == BTN_MUTE ? ARGB_MAKE(255, 245, 240, 244) : ARGB_MAKE(255, 165, 160, 168));
+            draw_icon_volume(g, bx - 8.5f, by - 8.5f, 17.0f, vc, g_muted);
+        }
+        {
+            REAL vx = (REAL)g_vol_rect.left;
+            REAL vw = (REAL)(g_vol_rect.right - g_vol_rect.left);
+            REAL vy = (REAL)g_vol_rect.top + 6.5f;
+            gp_round_rect(g, vx, vy, vw, 3.0f, 1.5f, ARGB_MAKE(255, 58, 28, 36), 0, 0);
+            double vfrac = g_muted ? 0.0 : (g_vol / 100.0);
+            if (vfrac < 0.0) vfrac = 0.0;
+            if (vfrac > 1.0) vfrac = 1.0;
+            REAL vfill_w = (REAL)(vw * vfrac);
+            if (vfill_w > 1.0f) gp_round_rect(g, vx, vy, vfill_w, 3.0f, 1.5f, ARGB_MAKE(255, 224, 24, 56), 0, 0);
+            gp_circle(g, vx + vfill_w, vy + 1.5f, 5.2f,
+                      ARGB_MAKE(255, 224, 24, 56), ARGB_MAKE(255, 64, 54, 60), 1.5f);
+        }
+    } else {
+        int bh = g_bar_visible ? BAR_HEIGHT : 0;
+        if (!g_has_media && h - th - bh > 120) {
+            draw_ruby_crystal_logo(g, w, th, h - th - bh);
+        }
+
+        // Bottom control bar (Video Mode)
+        if (g_bar_visible && h >= BAR_HEIGHT) {
         int bar_y = h - BAR_HEIGHT;
 
         GpSolidFill *bar_br = NULL;
@@ -997,6 +1240,7 @@ static void paint_window(HWND hwnd) {
             gp_text(g, L"SUBS", f_pill, (RectF){ (REAL)r.left + 26.0f, (REAL)r.top + 0.5f, (REAL)(r.right - r.left - 30.0f), (REAL)(r.bottom - r.top) },
                     StringAlignmentCenter, tc);
         }
+        }
     }
 
     GdipDeleteFont(f_title);
@@ -1149,7 +1393,7 @@ static void show_context_menu(int x, int y) {
     AppendMenuW(menu, MF_STRING | (g_ontop ? MF_CHECKED : 0), CMD_ONTOP, TW(L"Siempre visible", L"Always on Top"));
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING, CMD_SETTINGS, TW(L"Ajustes...\tF5", L"Settings...\tF5"));
-    AppendMenuW(menu, MF_STRING, CMD_ABOUT, TW(L"Acerca de Blood Player", L"About Blood Player"));
+    AppendMenuW(menu, MF_STRING, CMD_ABOUT, TW(L"Acerca de Bloody Player", L"About Bloody Player"));
     AppendMenuW(menu, MF_STRING, CMD_EXIT, TW(L"Salir", L"Exit"));
     TrackPopupMenu(menu, TPM_RIGHTBUTTON, x, y, 0, g_hwnd, NULL);
     DestroyMenu(menu);
@@ -1213,6 +1457,11 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return HTCLIENT;
     }
+    case WM_TIMER:
+        if (wp == 2 && g_audio_mode && g_playing) {
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+        return 0;
     case WM_SIZE:
         layout_children();
         return 0;
@@ -1744,7 +1993,7 @@ static void paint_settings_window(HWND hwnd) {
     GdipCreateFont(ff, 12.0f, FontStyleBold, UnitPixel, &f_val);
 
     draw_ruby_crystal_mark(g, 24.0f, 24.0f, 9.0f);
-    gp_text(g, TW(L"Ajustes — Blood Player", L"Settings — Blood Player"), f_hdr,
+    gp_text(g, TW(L"Ajustes — Bloody Player", L"Settings — Bloody Player"), f_hdr,
             (RectF){ 42.0f, 10.0f, (REAL)(w - 86), 28.0f }, StringAlignmentNear, ARGB_MAKE(255, 242, 238, 244));
 
     // Close button
@@ -1958,7 +2207,7 @@ int32_t rvp_init(int32_t width, int32_t height) {
     RegisterClassExW(&vwc);
 
     g_hwnd = CreateWindowExW(
-        WS_EX_ACCEPTFILES, L"RvpBloodMain", L"Blood Player",
+        WS_EX_ACCEPTFILES, L"RvpBloodMain", L"Bloody Player",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, width, height,
         NULL, NULL, hinst, NULL);
@@ -1995,6 +2244,9 @@ int32_t rvp_init(int32_t width, int32_t height) {
     mpv_set_option_string(g_mpv, "keep-open", "yes");
     mpv_set_option_string(g_mpv, "osc", "no");
     mpv_set_option_string(g_mpv, "osd-bar", "no");
+    mpv_set_option_string(g_mpv, "audio-display", "embedded-first");
+    mpv_set_option_string(g_mpv, "image-display-duration", "inf");
+    mpv_set_option_string(g_mpv, "background-color", "#0d0b0f");
     const char *spk_names[6] = { "auto-safe", "mono", "stereo", "2.1", "5.1", "7.1" };
     mpv_set_option_string(g_mpv, "audio-channels", spk_names[g_speaker_mode]);
 
@@ -2010,6 +2262,9 @@ int32_t rvp_init(int32_t width, int32_t height) {
     mpv_observe_property(g_mpv, 3, "pause", MPV_FORMAT_FLAG);
     mpv_observe_property(g_mpv, 4, "volume", MPV_FORMAT_DOUBLE);
     mpv_observe_property(g_mpv, 5, "mute", MPV_FORMAT_FLAG);
+    mpv_observe_property(g_mpv, 6, "media-title", MPV_FORMAT_STRING);
+    mpv_observe_property(g_mpv, 7, "metadata/by-key/artist", MPV_FORMAT_STRING);
+    mpv_observe_property(g_mpv, 8, "video-params/w", MPV_FORMAT_INT64);
 
     SetWindowPos(g_hwnd, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
     ShowWindow(g_hwnd, SW_SHOW);
@@ -2047,13 +2302,30 @@ int32_t rvp_poll_event(void) {
             if (!ev || ev->event_id == MPV_EVENT_NONE) break;
             if (ev->event_id == MPV_EVENT_PROPERTY_CHANGE) {
                 mpv_event_property *p = (mpv_event_property *)ev->data;
-                if (p->format == MPV_FORMAT_DOUBLE && p->data) {
+                if (strcmp(p->name, "video-params/w") == 0) {
+                    int has_art = (p->format == MPV_FORMAT_INT64 && p->data && (*(int64_t *)p->data > 0)) ? 1 : 0;
+                    if (has_art != g_has_cover_art) {
+                        g_has_cover_art = has_art;
+                        if (g_audio_mode) layout_children();
+                    }
+                } else if (p->format == MPV_FORMAT_DOUBLE && p->data) {
                     if (strcmp(p->name, "time-pos") == 0 && !g_dragging_seek) { g_pos = *(double *)p->data; dirty = 1; }
                     else if (strcmp(p->name, "duration") == 0) { g_dur = *(double *)p->data; dirty = 1; }
                     else if (strcmp(p->name, "volume") == 0 && !g_dragging_vol) { g_vol = *(double *)p->data; dirty = 1; }
                 } else if (p->format == MPV_FORMAT_FLAG && p->data) {
                     if (strcmp(p->name, "pause") == 0) { g_playing = g_has_media && !(*(int *)p->data); dirty = 1; }
                     else if (strcmp(p->name, "mute") == 0) { g_muted = *(int *)p->data; dirty = 1; }
+                } else if (p->format == MPV_FORMAT_STRING && p->data) {
+                    const char *s = *(const char **)p->data;
+                    if (s && s[0]) {
+                        if (strcmp(p->name, "media-title") == 0) {
+                            MultiByteToWideChar(CP_UTF8, 0, s, -1, g_track_title, 256);
+                            dirty = 1;
+                        } else if (strcmp(p->name, "metadata/by-key/artist") == 0) {
+                            MultiByteToWideChar(CP_UTF8, 0, s, -1, g_track_artist, 256);
+                            dirty = 1;
+                        }
+                    }
                 }
             } else if (ev->event_id == MPV_EVENT_END_FILE) {
                 mpv_event_end_file *ef = (mpv_event_end_file *)ev->data;
@@ -2105,13 +2377,45 @@ void rvp_toggle_ontop(void) {
     }
 }
 
+static void switch_audio_mode(int enable) {
+    if (!g_hwnd || g_audio_mode == enable) return;
+    if (g_fullscreen && enable) set_fullscreen(0);
+    g_audio_mode = enable;
+    RECT r;
+    GetWindowRect(g_hwnd, &r);
+    int cx = (r.left + r.right) / 2;
+    int cy = (r.top + r.bottom) / 2;
+    int nw = enable ? 380 : 1100;
+    int nh = enable ? 540 : 680;
+    if (enable) {
+        g_bar_visible = 1;
+        SetTimer(g_hwnd, 2, 33, NULL);
+    } else {
+        KillTimer(g_hwnd, 2);
+    }
+    SetWindowPos(g_hwnd, NULL, cx - nw / 2, cy - nh / 2, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE);
+    layout_children();
+}
+
+static int has_ext_ci(const char *path, const char *ext);
+
+static int is_audio_ext(const char *path) {
+    return has_ext_ci(path, ".mp3") || has_ext_ci(path, ".m4a") ||
+           has_ext_ci(path, ".aac") || has_ext_ci(path, ".flac") ||
+           has_ext_ci(path, ".wav") || has_ext_ci(path, ".ogg") ||
+           has_ext_ci(path, ".opus") || has_ext_ci(path, ".mka") ||
+           has_ext_ci(path, ".wma");
+}
+
 void rvp_mpv_cmd1(const char *a) {
     if (!g_mpv) return;
     if (strcmp(a, "stop") == 0) {
         g_has_media = 0;
+        g_has_cover_art = 0;
         g_playing = 0;
         g_pos = 0;
         g_dur = 0;
+        if (g_audio_mode) switch_audio_mode(0);
         layout_children();
     }
     const char *args[] = { a, NULL };
@@ -2173,15 +2477,12 @@ static int has_ext_ci(const char *path, const char *ext) {
 
 void rvp_load_last_path(int32_t kind) {
     if (!g_mpv || g_last_path[0] == 0) return;
-    if (kind == 0 && g_has_media) {
+    if (kind == 0 && g_has_media && !g_audio_mode) {
         if (has_ext_ci(g_last_path, ".srt") || has_ext_ci(g_last_path, ".ass") ||
             has_ext_ci(g_last_path, ".ssa") || has_ext_ci(g_last_path, ".vtt") ||
             has_ext_ci(g_last_path, ".sub")) {
             kind = 2;
-        } else if (has_ext_ci(g_last_path, ".mp3") || has_ext_ci(g_last_path, ".m4a") ||
-                   has_ext_ci(g_last_path, ".aac") || has_ext_ci(g_last_path, ".flac") ||
-                   has_ext_ci(g_last_path, ".wav") || has_ext_ci(g_last_path, ".ogg") ||
-                   has_ext_ci(g_last_path, ".opus") || has_ext_ci(g_last_path, ".mka")) {
+        } else if (is_audio_ext(g_last_path)) {
             kind = 1;
         }
     }
@@ -2194,7 +2495,23 @@ void rvp_load_last_path(int32_t kind) {
         mpv_command(g_mpv, args);
         rvp_osd("Subtitle loaded");
     } else {
+        int want_audio = is_audio_ext(g_last_path);
+        // Default title from filename without extension
+        const char *slash = strrchr(g_last_path, '\\');
+        const char *slash2 = strrchr(g_last_path, '/');
+        const char *base = g_last_path;
+        if (slash && slash + 1 > base) base = slash + 1;
+        if (slash2 && slash2 + 1 > base) base = slash2 + 1;
+        char clean[256];
+        strncpy_s(clean, sizeof(clean), base, _TRUNCATE);
+        char *dot = strrchr(clean, '.');
+        if (dot) *dot = '\0';
+        MultiByteToWideChar(CP_UTF8, 0, clean, -1, g_track_title, 256);
+        wcsncpy_s(g_track_artist, 256, L"Bloody Audio", _TRUNCATE);
+
         g_has_media = 1;
+        g_has_cover_art = 0;
+        switch_audio_mode(want_audio);
         layout_children();
         const char *args[] = { "loadfile", g_last_path, "replace", NULL };
         mpv_command(g_mpv, args);
@@ -2411,7 +2728,7 @@ static void paint_about_window(HWND hwnd) {
 
     // Ruby crystal icon + title + version
     draw_ruby_crystal_mark(g, (REAL)w * 0.5f, 46.0f, 26.0f);
-    gp_text(g, L"Blood Player", f_title, (RectF){ 20.0f, 78.0f, (REAL)(w - 40), 26.0f },
+    gp_text(g, L"Bloody Player", f_title, (RectF){ 20.0f, 78.0f, (REAL)(w - 40), 26.0f },
             StringAlignmentCenter, ARGB_MAKE(255, 244, 240, 246));
     gp_text(g, L"v" BP_VERSION L"  •  Blood + Win32 + libmpv", f_ver,
             (RectF){ 20.0f, 104.0f, (REAL)(w - 40), 20.0f },
